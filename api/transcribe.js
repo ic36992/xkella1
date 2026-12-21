@@ -1,3 +1,4 @@
+
 // xKELLA: serwer transkrypcji (Vercel Function).
 // Przyjmuje krótki fragment audio (WAV), wysyła go do OpenAI (whisper-1) i zwraca linijki z czasami słów.
 // Klucze trzymasz w zmiennych środowiskowych Vercela (OPENAI_API_KEY, APP_TOKEN), nigdy w kodzie ani na GitHubie.
@@ -41,9 +42,25 @@ const GHOST_PHRASES = [
   "thanks for watching",
   "thank you for watching",
   "subtitles by the amara org community",
+  "i do zobaczenia w kolejnym odcinku",
+  "i do zobaczenia w następnym odcinku",
+  "do zobaczenia w kolejnym odcinku",
+  "do zobaczenia w następnym odcinku",
+  "do zobaczenia w następnym filmie",
+  "do zobaczenia w kolejnym filmie",
+  "zapraszam do subskrypcji",
+  "zapraszam do subskrybowania",
+  "dziękuję za uwagę",
+  "dzięki za uwagę",
+  "dziękujemy za oglądanie",
+  "nie zapomnij zasubskrybować",
 ].map((p) => p.split(" "));
 
+const GHOST_ONLY = new Set(["dziękuję", "dzięki", "dzięki wielkie", "cześć", "do zobaczenia", "napisy", "tak", "no", "hej", "thank you", "thanks"]);
+
 function dropGhostPhrases(words) {
+  const whole = words.map((w) => String(w.word || "").toLowerCase().replace(/[^\p{L}\p{N} ]+/gu, "").trim()).join(" ").replace(/\s+/g, " ").trim();
+  if (words.length <= 3 && GHOST_ONLY.has(whole)) return [];
   const toks = [];
   words.forEach((w, i) => {
     String(w.word || "").toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean)
