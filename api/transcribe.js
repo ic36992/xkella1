@@ -29,6 +29,56 @@ function safeEqual(a, b) {
   return diff === 0;
 }
 
+// Whisper przy ciszy/samym podkładzie dopisuje frazy z napisów do filmów. Wycinamy znane.
+const GHOST_PHRASES = [
+  "napisy stworzone przez społeczność amara org",
+  "napisy stworzone przez społeczność amara",
+  "napisy przez społeczność amara org",
+  "napisy wykonane przez społeczność amara org",
+  "dziękuję za oglądanie",
+  "dzięki za oglądanie",
+  "subskrybuj kanał",
+  "thanks for watching",
+  "thank you for watching",
+  "subtitles by the amara org community",
+].map((p) => p.split(" "));
+
+function dropGhostPhrases(words) {
+  const toks = [];
+  words.forEach((w, i) => {
+    String(w.word || "").toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean)
+      .forEach((t) => toks.push({ t, i }));
+  });
+  const drop = new Set();
+  for (let k = 0; k < toks.length; k++) {
+    let best = 0;
+    for (const ph of GHOST_PHRASES) {
+      if (ph.length > best && ph.every((t, j) => toks[k + j] && toks[k + j].t === t)) best = ph.length;
+    }
+    if (best) {
+      for (let j = 0; j < best; j++) drop.add(toks[k + j].i);
+      k += best - 1;
+    }
+  }
+  return drop.size ? words.filter((_, i) => !drop.has(i)) : words;
+}
+
+// Słowo z wielkiej litery na końcu linijki to zwykle początek następnej: przenosimy je do niej.
+function pullCapitalsForward(lines) {
+  for (let i = 0; i < lines.length - 1; i++) {
+    const cur = lines[i], next = lines[i + 1];
+    if (!cur.words || !next.words || cur.words.length < 2) continue;
+    const last = cur.words[cur.words.length - 1];
+    if (!/^\p{Lu}/u.test(last.text)) continue;
+    cur.words.pop();
+    next.words.unshift(last);
+    cur.text = cur.words.map((w) => w.text).join(" ");
+    next.text = next.words.map((w) => w.text).join(" ");
+    next.time = Math.min(next.time, last.time);
+  }
+  return lines;
+}
+
 function buildLines(words, segments, offset) {
   const segOf = (t) => {
     for (const s of segments) if (t >= s.start - 0.05 && t <= s.end + 0.05) return s.id;
@@ -130,7 +180,7 @@ const handler = {
       return reply({ error: msg }, 502);
     }
     const data = await res.json();
-    const lines = buildLines(data.words || [], data.segments || [], start);
+    const lines = pullCapitalsForward(buildLines(dropGhostPhrases(data.words || []), data.segments || [], start));
     return reply({ lines, seconds: Math.round(((body.byteLength - 44) / 32000) * 10) / 10 });
   },
 };
