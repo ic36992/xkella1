@@ -1,0 +1,143 @@
+// xKELLA: serwer transkrypcji (Vercel Function).
+// Przyjmuje krótki fragment audio (WAV), wysyła go do OpenAI (whisper-1) i zwraca linijki z czasami słów.
+// Klucze trzymasz w zmiennych środowiskowych Vercela (OPENAI_API_KEY, APP_TOKEN), nigdy w kodzie ani na GitHubie.
+
+const MAX_BYTES = 1500000;   // ok. 46 s audio (WAV 16 kHz, mono, 16 bit); chroni przed dużymi rachunkami
+const MAX_GAP = 0.8;         // pauza (s), po której zaczyna się nowa linijka
+const MAX_CHARS = 42;        // dłuższe linijki są dzielone w miejscu największej pauzy
+const MODEL = "whisper-1";
+
+const CORS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, X-App-Token",
+  "Access-Control-Max-Age": "86400",
+};
+
+function reply(obj, status = 200) {
+  return new Response(JSON.stringify(obj), {
+    status,
+    headers: { "Content-Type": "application/json; charset=utf-8", ...CORS },
+  });
+}
+
+function safeEqual(a, b) {
+  a = String(a || ""); b = String(b || "");
+  let diff = a.length ^ b.length;
+  const n = Math.max(a.length, b.length);
+  for (let i = 0; i < n; i++) diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  return diff === 0;
+}
+
+function buildLines(words, segments, offset) {
+  const segOf = (t) => {
+    for (const s of segments) if (t >= s.start - 0.05 && t <= s.end + 0.05) return s.id;
+    return 0;
+  };
+  const ws = words
+    .map((w) => ({ s: w.start + offset, e: w.end + offset, t: String(w.word || "").trim(), seg: segOf(w.start) }))
+    .filter((w) => w.t);
+  const text = (arr) => arr.map((w) => w.t).join(" ");
+
+  // Za długi wers tniemy w miejscu największej pauzy (z lekką preferencją środka).
+  const splitLong = (arr) => {
+    if (text(arr).length <= MAX_CHARS || arr.length < 4) return [arr];
+    let best = -1, bestScore = -Infinity;
+    for (let i = 1; i < arr.length; i++) {
+      const left = text(arr.slice(0, i)), right = text(arr.slice(i));
+      if (left.length < 12 || right.length < 12) continue;
+      const gap = arr[i].s - arr[i - 1].e;
+      const score = gap - 0.003 * Math.abs(left.length - right.length);
+      if (score > bestScore) { best = i; bestScore = score; }
+    }
+    if (best < 0) return [arr];
+    return [...splitLong(arr.slice(0, best)), ...splitLong(arr.slice(best))];
+  };
+
+  const chunks = [];
+  let cur = [];
+  for (const w of ws) {
+    if (cur.length) {
+      const prev = cur[cur.length - 1];
+      if (w.seg !== prev.seg || w.s - prev.e > MAX_GAP) { chunks.push(cur); cur = []; }
+    }
+    cur.push(w);
+  }
+  if (cur.length) chunks.push(cur);
+
+  const lines = [];
+  for (const ch of chunks) {
+    for (const part of splitLong(ch)) {
+      lines.push({
+        time: Number(Math.min(...part.map((w) => w.s)).toFixed(2)),
+        text: text(part),
+        words: part.map((w) => ({ time: Number(w.s.toFixed(2)), text: w.t })),
+      });
+    }
+  }
+  return lines;
+}
+
+const handler = {
+  async fetch(request, env) {
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+    if (request.method !== "POST") return reply({ error: "Użyj metody POST." }, 405);
+
+    if (!env.OPENAI_API_KEY || !env.APP_TOKEN) {
+      return reply({ error: "Serwer nie jest skonfigurowany: brakuje sekretu OPENAI_API_KEY lub APP_TOKEN." }, 500);
+    }
+    if (!safeEqual(request.headers.get("X-App-Token"), env.APP_TOKEN)) {
+      return reply({ error: "Nieprawidłowy token. Sprawdź token w ustawieniach aplikacji." }, 401);
+    }
+
+    const declared = Number(request.headers.get("Content-Length") || 0);
+    if (declared > MAX_BYTES) return reply({ error: "Fragment audio jest za długi (limit ok. 45 s)." }, 413);
+    const body = await request.arrayBuffer();
+    if (body.byteLength > MAX_BYTES) return reply({ error: "Fragment audio jest za długi (limit ok. 45 s)." }, 413);
+    if (body.byteLength < 20000) return reply({ error: "Fragment audio jest za krótki albo pusty." }, 400);
+
+    const url = new URL(request.url);
+    const start = Math.max(0, Math.min(86400, parseFloat(url.searchParams.get("start")) || 0));
+    const lang = (url.searchParams.get("lang") || "").toLowerCase();
+    const hint = (url.searchParams.get("hint") || "").slice(0, 400);
+
+    const form = new FormData();
+    form.append("file", new Blob([body], { type: "audio/wav" }), "clip.wav");
+    form.append("model", MODEL);
+    form.append("response_format", "verbose_json");
+    form.append("timestamp_granularities[]", "word");
+    form.append("timestamp_granularities[]", "segment");
+    form.append("temperature", "0");
+    if (/^[a-z]{2}$/.test(lang)) form.append("language", lang);
+    if (hint) form.append("prompt", hint);
+
+    let res;
+    try {
+      res = await fetch("https://api.openai.com/v1/audio/transcriptions", {
+        method: "POST",
+        headers: { Authorization: "Bearer " + env.OPENAI_API_KEY },
+        body: form,
+        signal: AbortSignal.timeout(60000),
+      });
+    } catch (e) {
+      return reply({ error: "Nie udało się połączyć z OpenAI (przekroczono czas lub brak połączenia)." }, 504);
+    }
+    if (!res.ok) {
+      console.log("OpenAI error", res.status, (await res.text()).slice(0, 300));
+      const msg = res.status === 401 ? "OpenAI odrzuciło klucz API (sprawdź OPENAI_API_KEY)."
+        : res.status === 429 ? "Limit OpenAI wyczerpany lub brak środków na koncie API."
+        : "OpenAI zwróciło błąd " + res.status + ".";
+      return reply({ error: msg }, 502);
+    }
+    const data = await res.json();
+    const lines = buildLines(data.words || [], data.segments || [], start);
+    return reply({ lines, seconds: Math.round(((body.byteLength - 44) / 32000) * 10) / 10 });
+  },
+};
+
+// Vercel przekazuje zmienne środowiskowe przez process.env
+export default {
+  fetch(request) {
+    return handler.fetch(request, process.env);
+  },
+};
