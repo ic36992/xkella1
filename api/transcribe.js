@@ -198,7 +198,15 @@ const handler = {
     }
     const data = await res.json();
     const lines = pullCapitalsForward(buildLines(dropGhostPhrases(data.words || []), data.segments || [], start));
-    return reply({ lines, seconds: Math.round(((body.byteLength - 44) / 32000) * 10) / 10 });
+    const out = { lines, seconds: Math.round(((body.byteLength - 44) / 32000) * 10) / 10 };
+    if (url.searchParams.get("debug") === "1") {
+      // diagnostyka: surowe segmenty i pierwsze słowa (czasy względem wysłanego audio, bez przesunięcia)
+      out.raw = {
+        segments: (data.segments || []).map((s) => ({ start: s.start, end: s.end, text: s.text, no_speech: s.no_speech_prob, logprob: s.avg_logprob })),
+        firstWords: (data.words || []).slice(0, 25).map((w) => [w.word, w.start]),
+      };
+    }
+    return reply(out);
   },
 };
 
