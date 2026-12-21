@@ -1,4 +1,3 @@
-
 // xKELLA: serwer transkrypcji (Vercel Function).
 // Przyjmuje krótki fragment audio (WAV), wysyła go do OpenAI (whisper-1) i zwraca linijki z czasami słów.
 // Klucze trzymasz w zmiennych środowiskowych Vercela (OPENAI_API_KEY, APP_TOKEN), nigdy w kodzie ani na GitHubie.
@@ -54,9 +53,40 @@ const GHOST_PHRASES = [
   "dzięki za uwagę",
   "dziękujemy za oglądanie",
   "nie zapomnij zasubskrybować",
+  "nie zapomnijcie zasubskrybować",
+  "nie zapomnijcie zasubskrybować kanału",
+  "nie zapomnij zasubskrybować kanału",
+  "nie zapomnij subskrybować",
+  "nie zapomnijcie subskrybować",
+  "zasubskrybuj kanał",
+  "zasubskrybujcie kanał",
+  "zostaw łapkę w górę",
+  "zostawcie łapkę w górę",
+  "zostaw suba",
+  "dzięki za uwagę",
+  "dziękuję za obejrzenie",
+  "dzięki za obejrzenie",
+  "dziękuję bardzo za oglądanie",
 ].map((p) => p.split(" "));
 
 const GHOST_ONLY = new Set(["dziękuję", "dzięki", "dzięki wielkie", "cześć", "do zobaczenia", "napisy", "tak", "no", "hej", "thank you", "thanks"]);
+
+// Segmenty, w których model sam uważa, że nie ma mowy (no_speech), a mimo to coś „napisał",
+// to prawie zawsze halucynacja: krótkie, ultraszybkie albo wyraźnie „bez mowy".
+function dropNoSpeechWords(words, segments) {
+  const bad = (segments || []).filter((s) => {
+    const ns = Number(s.no_speech_prob ?? 0);
+    const dur = Math.max(0.01, Number(s.end) - Number(s.start));
+    const n = String(s.text || "").trim().split(/\s+/).filter(Boolean).length;
+    const rate = n / dur;
+    return ns >= 0.85 || (ns >= 0.6 && (dur < 2.5 || rate > 6)) || rate > 9;
+  });
+  if (!bad.length) return words;
+  return words.filter((w) => {
+    const t = Number(w.start ?? w.time ?? 0);
+    return !bad.some((s) => t >= s.start - 0.05 && t <= s.end + 0.05);
+  });
+}
 
 function dropGhostPhrases(words) {
   const whole = words.map((w) => String(w.word || "").toLowerCase().replace(/[^\p{L}\p{N} ]+/gu, "").trim()).join(" ").replace(/\s+/g, " ").trim();
@@ -197,7 +227,7 @@ const handler = {
       return reply({ error: msg }, 502);
     }
     const data = await res.json();
-    const lines = pullCapitalsForward(buildLines(dropGhostPhrases(data.words || []), data.segments || [], start));
+    const lines = pullCapitalsForward(buildLines(dropGhostPhrases(dropNoSpeechWords(data.words || [], data.segments || [])), data.segments || [], start));
     const out = { lines, seconds: Math.round(((body.byteLength - 44) / 32000) * 10) / 10 };
     if (url.searchParams.get("debug") === "1") {
       // diagnostyka: surowe segmenty i pierwsze słowa (czasy względem wysłanego audio, bez przesunięcia)
