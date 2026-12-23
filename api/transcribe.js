@@ -88,6 +88,34 @@ function dropNoSpeechWords(words, segments) {
   });
 }
 
+// Gdy w nagraniu jest sam podkład, Whisper potrafi „przepisać" podpowiedź (hint) z pola w aplikacji
+// (np. „muzyczka tekst piosenki slang wulgaryzmy") albo w kółko powtarzać jej słowa. Wycinamy to.
+const hintStem = (t) => String(t || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "").slice(0, 6);
+function dropHintEcho(words, segments, hint) {
+  const stems = new Set(String(hint || "").split(/[^\p{L}\p{N}]+/u).filter((t) => t.length >= 4).map(hintStem));
+  if (!stems.size) return words;
+  const isHint = (t) => stems.has(hintStem(t));
+  const bad = (segments || []).filter((s) => {
+    const toks = String(s.text || "").split(/\s+/).filter(Boolean);
+    if (!toks.length) return false;
+    const frac = toks.filter(isHint).length / toks.length;
+    const ns = Number(s.no_speech_prob ?? 0);
+    return (toks.length >= 2 && frac >= 0.6) || (toks.length === 1 && frac === 1 && ns >= 0.3);
+  });
+  let out = bad.length
+    ? words.filter((w) => { const t = Number(w.start ?? 0); return !bad.some((s) => t >= s.start - 0.05 && t <= s.end + 0.05); })
+    : words;
+  // serie 3+ tych samych słów z podpowiedzi pod rząd (np. „wulgaryzmy wulgaryzmy wulgaryzmy")
+  const drop = new Set();
+  for (let i = 0; i < out.length;) {
+    let j = i;
+    while (j + 1 < out.length && hintStem(out[j + 1].word) === hintStem(out[i].word)) j++;
+    if (j - i + 1 >= 3 && isHint(out[i].word)) for (let k = i; k <= j; k++) drop.add(k);
+    i = j + 1;
+  }
+  return drop.size ? out.filter((_, i) => !drop.has(i)) : out;
+}
+
 function dropGhostPhrases(words) {
   const whole = words.map((w) => String(w.word || "").toLowerCase().replace(/[^\p{L}\p{N} ]+/gu, "").trim()).join(" ").replace(/\s+/g, " ").trim();
   if (words.length <= 3 && GHOST_ONLY.has(whole)) return [];
@@ -227,7 +255,7 @@ const handler = {
       return reply({ error: msg }, 502);
     }
     const data = await res.json();
-    const lines = pullCapitalsForward(buildLines(dropGhostPhrases(dropNoSpeechWords(data.words || [], data.segments || [])), data.segments || [], start));
+    const lines = pullCapitalsForward(buildLines(dropGhostPhrases(dropHintEcho(dropNoSpeechWords(data.words || [], data.segments || []), data.segments || [], hint)), data.segments || [], start));
     const out = { lines, seconds: Math.round(((body.byteLength - 44) / 32000) * 10) / 10 };
     if (url.searchParams.get("debug") === "1") {
       // diagnostyka: surowe segmenty i pierwsze słowa (czasy względem wysłanego audio, bez przesunięcia)
