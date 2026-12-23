@@ -6,7 +6,7 @@
 //   APP_TOKEN             - (opcjonalnie) token właściciela: omija konta i limity, do Twoich testów
 //   SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY - (opcjonalnie) domyślnie projekt versecut
 
-const MAX_BYTES = 1500000;   // ok. 46 s audio (WAV 16 kHz, mono, 16 bit); chroni przed dużymi rachunkami
+const MAX_BYTES = 2150000;   // ok. 67 s audio (plan Pro: klip do 60 s + zapas) (WAV 16 kHz, mono, 16 bit); chroni przed dużymi rachunkami
 const MAX_GAP = 0.8;         // pauza (s), po której zaczyna się nowa linijka
 const MAX_CHARS = 42;        // dłuższe linijki są dzielone w miejscu największej pauzy
 const MODEL = "whisper-1";
@@ -253,9 +253,9 @@ const handler = {
     }
 
     const declared = Number(request.headers.get("Content-Length") || 0);
-    if (declared > MAX_BYTES) return reply({ error: "Fragment audio jest za długi (limit ok. 45 s)." }, 413);
+    if (declared > MAX_BYTES) return reply({ error: "Fragment audio jest za długi (limit ok. 65 s)." }, 413);
     const body = await request.arrayBuffer();
-    if (body.byteLength > MAX_BYTES) return reply({ error: "Fragment audio jest za długi (limit ok. 45 s)." }, 413);
+    if (body.byteLength > MAX_BYTES) return reply({ error: "Fragment audio jest za długi (limit ok. 65 s)." }, 413);
     if (body.byteLength < 20000) return reply({ error: "Fragment audio jest za krótki albo pusty." }, 400);
 
     const url = new URL(request.url);
