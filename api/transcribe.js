@@ -1,16 +1,22 @@
 // xKELLA: serwer transkrypcji (Vercel Function).
 // Przyjmuje krótki fragment audio (WAV), wysyła go do OpenAI (whisper-1) i zwraca linijki z czasami słów.
-// Klucze trzymasz w zmiennych środowiskowych Vercela (OPENAI_API_KEY, APP_TOKEN), nigdy w kodzie ani na GitHubie.
+// Klucze trzymasz w zmiennych środowiskowych Vercela, nigdy w kodzie ani na GitHubie:
+//   OPENAI_API_KEY        - klucz OpenAI
+//   SUPABASE_SERVICE_KEY  - klucz TAJNY Supabase (sb_secret_...), do sprawdzania planu i liczenia limitów
+//   APP_TOKEN             - (opcjonalnie) token właściciela: omija konta i limity, do Twoich testów
+//   SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY - (opcjonalnie) domyślnie projekt versecut
 
 const MAX_BYTES = 1500000;   // ok. 46 s audio (WAV 16 kHz, mono, 16 bit); chroni przed dużymi rachunkami
 const MAX_GAP = 0.8;         // pauza (s), po której zaczyna się nowa linijka
 const MAX_CHARS = 42;        // dłuższe linijki są dzielone w miejscu największej pauzy
 const MODEL = "whisper-1";
+const SB_URL_DEFAULT = "https://czpwadifkkkldgubbjsx.supabase.co";
+const SB_PUB_DEFAULT = "sb_publishable_OeHIoCE1OpeNs-TYCf1v9w_WzFWuCLe";
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, X-App-Token",
+  "Access-Control-Allow-Headers": "Content-Type, X-App-Token, Authorization",
   "Access-Control-Max-Age": "86400",
 };
 
@@ -29,48 +35,6 @@ function safeEqual(a, b) {
   return diff === 0;
 }
 
-// Whisper przy ciszy/samym podkładzie dopisuje frazy z napisów do filmów. Wycinamy znane.
-const GHOST_PHRASES = [
-  "napisy stworzone przez społeczność amara org",
-  "napisy stworzone przez społeczność amara",
-  "napisy przez społeczność amara org",
-  "napisy wykonane przez społeczność amara org",
-  "dziękuję za oglądanie",
-  "dzięki za oglądanie",
-  "subskrybuj kanał",
-  "thanks for watching",
-  "thank you for watching",
-  "subtitles by the amara org community",
-  "i do zobaczenia w kolejnym odcinku",
-  "i do zobaczenia w następnym odcinku",
-  "do zobaczenia w kolejnym odcinku",
-  "do zobaczenia w następnym odcinku",
-  "do zobaczenia w następnym filmie",
-  "do zobaczenia w kolejnym filmie",
-  "zapraszam do subskrypcji",
-  "zapraszam do subskrybowania",
-  "dziękuję za uwagę",
-  "dzięki za uwagę",
-  "dziękujemy za oglądanie",
-  "nie zapomnij zasubskrybować",
-  "nie zapomnijcie zasubskrybować",
-  "nie zapomnijcie zasubskrybować kanału",
-  "nie zapomnij zasubskrybować kanału",
-  "nie zapomnij subskrybować",
-  "nie zapomnijcie subskrybować",
-  "zasubskrybuj kanał",
-  "zasubskrybujcie kanał",
-  "zostaw łapkę w górę",
-  "zostawcie łapkę w górę",
-  "zostaw suba",
-  "dzięki za uwagę",
-  "dziękuję za obejrzenie",
-  "dzięki za obejrzenie",
-  "dziękuję bardzo za oglądanie",
-].map((p) => p.split(" "));
-
-const GHOST_ONLY = new Set(["dziękuję", "dzięki", "dzięki wielkie", "cześć", "do zobaczenia", "napisy", "tak", "no", "hej", "thank you", "thanks"]);
-
 // Segmenty, w których model sam uważa, że nie ma mowy (no_speech), a mimo to coś „napisał",
 // to prawie zawsze halucynacja: krótkie, ultraszybkie albo wyraźnie „bez mowy".
 function dropNoSpeechWords(words, segments) {
@@ -79,11 +43,50 @@ function dropNoSpeechWords(words, segments) {
     const dur = Math.max(0.01, Number(s.end) - Number(s.start));
     const n = String(s.text || "").trim().split(/\s+/).filter(Boolean).length;
     const rate = n / dur;
-    return ns >= 0.85 || (ns >= 0.6 && (dur < 2.5 || rate > 6)) || rate > 9;
+    const lp = s.avg_logprob === undefined ? 0 : Number(s.avg_logprob);
+    const cr = Number(s.compression_ratio ?? 0);
+    const txt = String(s.text || "").toLowerCase();
+    // typowe „zakończenia" doklejane do ciszy/podkładu: prośby o follow/subskrypcję/lajk
+    const cta = /(follow|zafollow|obserwuj|subskry|zasubskry|facebook|instagram|youtube|tiktok|polub|lajk|łapk|kanał|komentarz|dzwonek|zobaczenia|odcink|oglądani|dziękuj|dzięki za|napisy|amara|thanks for|thank you for)/.test(txt);
+    return ns >= 0.6 || (ns >= 0.4 && lp < -0.8) || lp < -1.1 || cr > 2.4
+      || (cta && (ns >= 0.15 || lp < -0.5)) || (ns >= 0.3 && (dur < 2.5 || rate > 6)) || rate > 9;
   });
   if (!bad.length) return words;
   return words.filter((w) => {
     const t = Number(w.start ?? w.time ?? 0);
+    return !bad.some((s) => t >= s.start - 0.05 && t <= s.end + 0.05);
+  });
+}
+
+// Gdy w klipie nie ma wokalu, Whisper zwykle zmyśla JEDNO krótkie zdanie (często na początku/końcu).
+// Prawdziwy tekst to wiele segmentów i dużo słów. Dlatego: mało słów + niepewność modelu = nic nie zwracamy.
+function segDoubt(s) {
+  const ns = Number(s.no_speech_prob ?? 0);
+  const lp = s.avg_logprob === undefined ? 0 : Number(s.avg_logprob);
+  const cr = Number(s.compression_ratio ?? 0);
+  return ns >= 0.2 || lp < -0.5 || cr > 2.0;
+}
+function dropSparseDoubt(words, segments) {
+  if (!words.length) return words;
+  const segs = (segments || []).filter((s) => words.some((w) => {
+    const t = Number(w.start ?? 0);
+    return t >= s.start - 0.05 && t <= s.end + 0.05;
+  }));
+  if (!segs.length) return words;
+  // A) w całym klipie bardzo mało słów i któryś segment jest niepewny -> to nie jest wokal
+  if (words.length <= 10 && segs.some(segDoubt)) return [];
+  // B) krótki, niepewny segment osamotniony (>=4 s od innych segmentów)
+  const bad = segs.filter((s, i) => {
+    const n = String(s.text || "").trim().split(/\s+/).filter(Boolean).length;
+    if (n > 8 || !segDoubt(s)) return false;
+    const prev = segs[i - 1], next = segs[i + 1];
+    const gapPrev = prev ? s.start - prev.end : Infinity;
+    const gapNext = next ? next.start - s.end : Infinity;
+    return Math.min(gapPrev, gapNext) >= 4;
+  });
+  if (!bad.length) return words;
+  return words.filter((w) => {
+    const t = Number(w.start ?? 0);
     return !bad.some((s) => t >= s.start - 0.05 && t <= s.end + 0.05);
   });
 }
@@ -114,28 +117,6 @@ function dropHintEcho(words, segments, hint) {
     i = j + 1;
   }
   return drop.size ? out.filter((_, i) => !drop.has(i)) : out;
-}
-
-function dropGhostPhrases(words) {
-  const whole = words.map((w) => String(w.word || "").toLowerCase().replace(/[^\p{L}\p{N} ]+/gu, "").trim()).join(" ").replace(/\s+/g, " ").trim();
-  if (words.length <= 3 && GHOST_ONLY.has(whole)) return [];
-  const toks = [];
-  words.forEach((w, i) => {
-    String(w.word || "").toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean)
-      .forEach((t) => toks.push({ t, i }));
-  });
-  const drop = new Set();
-  for (let k = 0; k < toks.length; k++) {
-    let best = 0;
-    for (const ph of GHOST_PHRASES) {
-      if (ph.length > best && ph.every((t, j) => toks[k + j] && toks[k + j].t === t)) best = ph.length;
-    }
-    if (best) {
-      for (let j = 0; j < best; j++) drop.add(toks[k + j].i);
-      k += best - 1;
-    }
-  }
-  return drop.size ? words.filter((_, i) => !drop.has(i)) : words;
 }
 
 // Słowo z wielkiej litery na końcu linijki to zwykle początek następnej: przenosimy je do niej.
@@ -203,16 +184,72 @@ function buildLines(words, segments, offset) {
   return lines;
 }
 
+// --- konta i limity (Supabase) ---
+async function sbUser(request, env) {
+  const m = (request.headers.get("Authorization") || "").match(/^Bearer\s+(.+)$/i);
+  if (!m) return null;
+  try {
+    const r = await fetch((env.SUPABASE_URL || SB_URL_DEFAULT) + "/auth/v1/user", {
+      headers: { Authorization: "Bearer " + m[1], apikey: env.SUPABASE_PUBLISHABLE_KEY || SB_PUB_DEFAULT },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!r.ok) return null;
+    const u = await r.json();
+    return u && u.id ? u : null;
+  } catch (_) { return null; }
+}
+function sbRest(env, path, init = {}) {
+  return fetch((env.SUPABASE_URL || SB_URL_DEFAULT) + "/rest/v1/" + path, {
+    ...init,
+    headers: { apikey: env.SUPABASE_SERVICE_KEY, "Content-Type": "application/json", ...(init.headers || {}) },
+    signal: AbortSignal.timeout(8000),
+  });
+}
+// Zwraca { limit, used } albo { error, status, code }
+async function checkQuota(env, userId) {
+  try {
+    const pr = await sbRest(env, "profiles?id=eq." + encodeURIComponent(userId) + "&select=plan");
+    if (!pr.ok) throw new Error("profiles " + pr.status);
+    const planId = ((await pr.json())[0] || {}).plan || "free";
+    const pl = await sbRest(env, "plans?id=eq." + encodeURIComponent(planId) + "&select=ai_per_month,name");
+    if (!pl.ok) throw new Error("plans " + pl.status);
+    const plan = (await pl.json())[0] || { ai_per_month: 0, name: "Free" };
+    const limit = Number(plan.ai_per_month) || 0;
+    if (limit <= 0) return { error: "Wykrywanie tekstu (AI) jest dostępne w planach Basic i Pro.", status: 403, code: "plan" };
+    const d = new Date();
+    const since = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1)).toISOString();
+    const ur = await sbRest(env, "usage_log?user_id=eq." + encodeURIComponent(userId) + "&created_at=gte." + encodeURIComponent(since) + "&select=id", {
+      headers: { Prefer: "count=exact", Range: "0-0" },
+    });
+    if (!ur.ok && ur.status !== 206) throw new Error("usage " + ur.status);
+    const used = Number(((ur.headers.get("content-range") || "").split("/")[1])) || 0;
+    if (used >= limit) return { error: "Wykorzystałeś limit " + limit + " wykryć tekstu w tym miesiącu. Limit odnowi się 1. dnia miesiąca.", status: 429, code: "limit" };
+    return { limit, used };
+  } catch (e) {
+    console.log("quota error", String(e).slice(0, 200));
+    return { error: "Nie udało się sprawdzić Twojego planu. Spróbuj ponownie za chwilę.", status: 503, code: "quota" };
+  }
+}
+
 const handler = {
   async fetch(request, env) {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
     if (request.method !== "POST") return reply({ error: "Użyj metody POST." }, 405);
 
-    if (!env.OPENAI_API_KEY || !env.APP_TOKEN) {
-      return reply({ error: "Serwer nie jest skonfigurowany: brakuje sekretu OPENAI_API_KEY lub APP_TOKEN." }, 500);
+    if (!env.OPENAI_API_KEY) {
+      return reply({ error: "Serwer nie jest skonfigurowany: brakuje sekretu OPENAI_API_KEY." }, 500);
     }
-    if (!safeEqual(request.headers.get("X-App-Token"), env.APP_TOKEN)) {
-      return reply({ error: "Nieprawidłowy token. Sprawdź token w ustawieniach aplikacji." }, 401);
+    // 1) token właściciela (testy, bez limitów) albo 2) konto użytkownika z limitem planu
+    const sentToken = request.headers.get("X-App-Token");
+    const owner = !!(sentToken && env.APP_TOKEN && safeEqual(sentToken, env.APP_TOKEN));
+    if (sentToken && !owner) return reply({ error: "Nieprawidłowy token. Sprawdź token w ustawieniach aplikacji.", code: "token" }, 401);
+    let user = null, quota = null;
+    if (!owner) {
+      if (!env.SUPABASE_SERVICE_KEY) return reply({ error: "Serwer nie jest skonfigurowany: brakuje SUPABASE_SERVICE_KEY." }, 500);
+      user = await sbUser(request, env);
+      if (!user) return reply({ error: "Zaloguj się, aby korzystać z wykrywania tekstu.", code: "auth" }, 401);
+      quota = await checkQuota(env, user.id);
+      if (quota.error) return reply({ error: quota.error, code: quota.code }, quota.status);
     }
 
     const declared = Number(request.headers.get("Content-Length") || 0);
@@ -255,8 +292,18 @@ const handler = {
       return reply({ error: msg }, 502);
     }
     const data = await res.json();
-    const lines = pullCapitalsForward(buildLines(dropGhostPhrases(dropHintEcho(dropNoSpeechWords(data.words || [], data.segments || []), data.segments || [], hint)), data.segments || [], start));
-    const out = { lines, seconds: Math.round(((body.byteLength - 44) / 32000) * 10) / 10 };
+    let usage = null;
+    if (user && quota) {
+      // zapisujemy użycie od razu po udanym wywołaniu OpenAI (koszt został poniesiony)
+      try {
+        await sbRest(env, "usage_log", { method: "POST", headers: { Prefer: "return=minimal" }, body: JSON.stringify({ user_id: user.id, seconds: Math.round(((body.byteLength - 44) / 32000) * 10) / 10 }) });
+      } catch (e) { console.log("usage insert error", String(e).slice(0, 200)); }
+      usage = { used: quota.used + 1, limit: quota.limit };
+    }
+    const lines = pullCapitalsForward(buildLines(dropSparseDoubt(dropHintEcho(dropNoSpeechWords(data.words || [], data.segments || []), data.segments || [], hint), data.segments || []), data.segments || [], start));
+    const segInfo = (data.segments || []).slice(0, 40).map((x) => ({ s: +Number(x.start).toFixed(1), e: +Number(x.end).toFixed(1), t: String(x.text || "").trim().slice(0, 80), ns: +Number(x.no_speech_prob ?? 0).toFixed(2), lp: +Number(x.avg_logprob ?? 0).toFixed(2), cr: +Number(x.compression_ratio ?? 0).toFixed(1) }));
+    const out = { lines, segs: segInfo, seconds: Math.round(((body.byteLength - 44) / 32000) * 10) / 10 };
+    if (usage) out.usage = usage;
     if (url.searchParams.get("debug") === "1") {
       // diagnostyka: surowe segmenty i pierwsze słowa (czasy względem wysłanego audio, bez przesunięcia)
       out.raw = {
